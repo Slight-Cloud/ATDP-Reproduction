@@ -1,27 +1,65 @@
-pate/checkpoint
-pate/logs
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
 
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter
+*.ipynb
+.ipynb_checkpoints/
+
+# Mac
+.DS_Store
 __MACOSX/
 
+# Model files
 *.pt
-.vscode/
-__pycache__/
-*pyc
-.idea
-*ipynb
-*npy
+*.bin
+*.pth
+*.ckpt
+*.safetensors
 
+# Data files
+*.npy
+*.npz
+*.pkl
+*.pickle
+
+
+# Checkpoints and outputs
+checkpoint/
+checkpoints/
+output/
+outputs/
+output_*/
+pate/checkpoint
+pate/logs
 label_dp_antipodes/output
 label_dp_antipodes/checkpoint/
-
 random_response/checkpoint/
 
+# Large data files
 abcd/data/abcd_v1.1.json
 
+# private-transformers generated files (keep the source code)
+private-transformers/**/__pycache__/
+private-transformers/**/*.pyc
+private-transformers/**/*.pyo
+private-transformers/*.egg-info/
+private-transformers/.DS_Store
 private-transformers/examples/table2text/output/*
 private-transformers/examples/table2text/output/wiki/*
-
-
 private-transformers/examples/classification/data/datasets.tar
 private-transformers/examples/classification/data/original
 private-transformers/examples/classification/output
@@ -29,5 +67,16 @@ private-transformers/examples/classification/data/normalized/
 private-transformers/examples/classification/data/normalized_mask/
 private-transformers/examples/classification/data/normalized_big_mask/
 
+# Images
 *.png
+*.jpg
+*.jpeg
+
+# Specific directories
 data/abcd/error_rate_abcd_my_delex-entity_only_high_3.13828/
+
+# Temporary files
+tmp/
+tmp_*/
+temp/
+*.tmp

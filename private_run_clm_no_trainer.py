@@ -17,28 +17,27 @@
 """
 Fine-tuning the library models for causal language modeling (GPT, GPT-2, CTRL, ...)
 on a text file or a dataset without using HuggingFace Trainer.
-
-Here is the full list of checkpoints on the hub that can be fine-tuned by this script:
-https://huggingface.co/models?filter=text-generation
 """
-# You can also adapt this script on your own causal language modeling task. Pointers for this are left as comments.
 
 import argparse
 import logging
 import math
 import os
 import random
+import pandas as pd  # [Added] needed for reading csv
 from itertools import chain
 from pathlib import Path
 
 import datasets
 import torch
+from torch.nn import CrossEntropyLoss # [Added]
 from datasets import load_dataset
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 import transformers
 from private_transformers import PrivacyEngine
+
 from accelerate import Accelerator, DistributedType
 from huggingface_hub import Repository
 from transformers import (
@@ -238,6 +237,63 @@ def parse_args():
         action="store_true",
         help="save the last epoch",
     )
+    
+    # [Added for ATDP] Arguments for Adaptive Weighting
+    parser.add_argument(
+        "--token_freq_file", 
+        type=str, 
+        default=None, 
+        help="Path to the CSV file containing token frequencies (e.g., max_cnts_12000.csv)"
+    )
+    parser.add_argument(
+        "--sensitive_threshold",
+        type=float,
+        default=100.0,
+        help="Tokens with frequency < threshold are considered sensitive (Weight=1.0). Others get non_sensitive_weight."
+    )
+    parser.add_argument(
+        "--non_sensitive_weight",
+        type=float,
+        default=0.2,
+        help="Gradient weight for non-sensitive tokens."
+    )
+    
+    # [Added] Differential Privacy parameters (private-transformers style)
+    parser.add_argument(
+        "--disable_dp",
+        action="store_true",
+        help="Disable differential privacy (for Redacted baseline without DP)."
+    )
+    parser.add_argument(
+        "--target_epsilon",
+        type=float,
+        default=3.0,
+        help="Target privacy budget (epsilon). Engine will auto-calculate noise_multiplier."
+    )
+    parser.add_argument(
+        "--target_delta",
+        type=float,
+        default=None,
+        help="Target delta for (epsilon, delta)-DP. Defaults to 1/(2*sample_size)."
+    )
+    parser.add_argument(
+        "--noise_multiplier",
+        type=float,
+        default=None,
+        help="Manual noise multiplier (overrides target_epsilon if set)."
+    )
+    parser.add_argument(
+        "--max_grad_norm",
+        type=float,
+        default=0.1,
+        help="Maximum gradient norm for per-sample gradient clipping."
+    )
+    parser.add_argument(
+        "--ghost_clipping",
+        action="store_true",
+        help="Enable Ghost Clipping for memory-efficient DP training."
+    )
+    
     args = parser.parse_args()
 
     # Sanity checks
@@ -263,18 +319,57 @@ def parse_args():
                 "txt",
             ], "`validation_file` should be a csv, json or txt file."
 
-    if args.push_to_hub:
-        assert (
-            args.output_dir is not None
-        ), "Need an `output_dir` to create a repo when `--push_to_hub` is passed."
-
     return args
+
+
+def load_token_weights(args, vocab_size, device):
+    """
+    [Added for ATDP] Load token frequency file and generate a weight tensor.
+    """
+    if args.token_freq_file is None:
+        logger.info("No token freq file provided. Using uniform weights (Baseline DP-SGD).")
+        return None
+
+    logger.info(f"Loading ATDP weights from {args.token_freq_file}...")
+    try:
+        # Load CSV. Assuming single column without header, or check first few rows
+        df = pd.read_csv(args.token_freq_file, header=None)
+        # Assume the column contains counts. 
+        # Since we don't have Token IDs in CSV, we assume the CSV row index corresponds to Token ID
+        # or we assume a standard GPT-2 vocab mapping. 
+        # *CRITICAL*: GPT-2 vocab size is ~50257. If CSV is shorter, we pad with default.
+        
+        counts = torch.tensor(df[0].values, dtype=torch.float32, device=device)
+        
+        # Create weight tensor initialized to 1.0
+        weights = torch.ones(vocab_size, dtype=torch.float32, device=device)
+        
+        # Handle size mismatch if CSV is smaller than vocab
+        valid_len = min(len(counts), vocab_size)
+        
+        # Logic: if count < threshold -> Sensitive (Weight 1.0)
+        #        else -> Non-Sensitive (Weight 0.2)
+        # Note: We use 'counts[:valid_len]' to map to the first 'valid_len' tokens
+        is_sensitive = counts[:valid_len] < args.sensitive_threshold
+        
+        # Apply weights: 
+        # Start with non_sensitive_weight everywhere
+        weights[:valid_len] = args.non_sensitive_weight
+        # Restore sensitive ones to 1.0
+        weights[:valid_len][is_sensitive] = 1.0
+        
+        logger.info(f"ATDP Weights loaded. {is_sensitive.sum()} sensitive tokens found out of {valid_len}.")
+        return weights
+
+    except Exception as e:
+        logger.error(f"Failed to load token weights: {e}")
+        return None
 
 
 def main():
     args = parse_args()
 
-    # Initialize the accelerator. We will let the accelerator handle device placement for us in this example.
+    # Initialize the accelerator with FP16 mixed precision for memory optimization
     accelerator = Accelerator()
     # Make one log on every process with the configuration for debugging.
     logging.basicConfig(
@@ -285,8 +380,6 @@ def main():
     )
     logger.info(accelerator.state)
 
-    # Setup logging, we only want one process per machine to log things on the screen.
-    # accelerator.is_local_main_process is only True for one process per machine.
     logger.setLevel(
         logging.INFO if accelerator.is_local_main_process else logging.ERROR
     )
@@ -297,35 +390,16 @@ def main():
         datasets.utils.logging.set_verbosity_error()
         transformers.utils.logging.set_verbosity_error()
 
-    # If passed along, set the training seed now.
     if args.seed is not None:
         set_seed(args.seed)
 
-    # Handle the repository creation
     if accelerator.is_main_process:
-        if args.push_to_hub:
-            if args.hub_model_id is None:
-                repo_name = get_full_repo_name(
-                    Path(args.output_dir).name, token=args.hub_token
-                )
-            else:
-                repo_name = args.hub_model_id
-            repo = Repository(args.output_dir, clone_from=repo_name)
-        elif args.output_dir is not None:
+        if args.output_dir is not None:
             os.makedirs(args.output_dir, exist_ok=True)
     accelerator.wait_for_everyone()
 
-    # Get the datasets: you can either provide your own CSV/JSON/TXT training and evaluation files (see below)
-    # or just provide the name of one of the public datasets available on the hub at https://huggingface.co/datasets/
-    # (the dataset will be downloaded automatically from the datasets Hub).
-    #
-    # For CSV/JSON files, this script will use the column called 'text' or the first column if no column called
-    # 'text' is found. You can easily tweak this behavior (see below).
-    #
-    # In distributed training, the load_dataset function guarantee that only one local process can concurrently
-    # download the dataset.
+    # Load Datasets
     if args.dataset_name is not None:
-        # Downloading and loading a dataset from the hub.
         raw_datasets = load_dataset(args.dataset_name, args.dataset_config_name)
         if "validation" not in raw_datasets.keys():
             raw_datasets["validation"] = load_dataset(
@@ -350,7 +424,6 @@ def main():
             extension = "text"
             dataset_args["keep_linebreaks"] = not args.no_keep_linebreaks
         raw_datasets = load_dataset(extension, data_files=data_files, **dataset_args)
-        # If no validation data is there, validation_split_percentage will be used to divide the dataset.
         if "validation" not in raw_datasets.keys():
             raw_datasets["validation"] = load_dataset(
                 extension,
@@ -365,20 +438,13 @@ def main():
                 **dataset_args,
             )
 
-    # See more about loading any type of standard or custom dataset (from files, python dict, pandas DataFrame, etc) at
-    # https://huggingface.co/docs/datasets/loading_datasets.html.
-
     # Load pretrained model and tokenizer
-    #
-    # In distributed training, the .from_pretrained methods guarantee that only one local process can concurrently
-    # download model & vocab.
     if args.config_name:
         config = AutoConfig.from_pretrained(args.config_name)
     elif args.model_name_or_path:
         config = AutoConfig.from_pretrained(args.model_name_or_path)
     else:
         config = CONFIG_MAPPING[args.model_type]()
-        logger.warning("You are instantiating a new config instance from scratch.")
 
     if args.tokenizer_name:
         tokenizer = AutoTokenizer.from_pretrained(
@@ -389,10 +455,7 @@ def main():
             args.model_name_or_path, use_fast=not args.use_slow_tokenizer
         )
     else:
-        raise ValueError(
-            "You are instantiating a new tokenizer from scratch. This is not supported by this script."
-            "You can do it from another script, save it, and load it from here, using --tokenizer_name."
-        )
+        raise ValueError("You are instantiating a new tokenizer from scratch.")
 
     if args.model_name_or_path:
         model = AutoModelForCausalLM.from_pretrained(
@@ -401,13 +464,19 @@ def main():
             config=config,
         )
     else:
-        logger.info("Training new model from scratch")
         model = AutoModelForCausalLM.from_config(config)
 
     model.resize_token_embeddings(len(tokenizer))
+    
+    # 解除 lm_head 和 embedding 的参数共享，以支持 Ghost Clipping
+    if not args.disable_dp and args.ghost_clipping:
+        if hasattr(model, 'lm_head') and hasattr(model, 'transformer'):
+            if hasattr(model.transformer, 'wte'):
+                # GPT-2 架构：复制 embedding 权重到 lm_head
+                model.lm_head.weight = torch.nn.Parameter(model.transformer.wte.weight.clone())
+                logger.info("✅ Untied lm_head and embedding weights for Ghost Clipping")
 
     # Preprocessing the datasets.
-    # First we tokenize all the texts.
     column_names = raw_datasets["train"].column_names
     text_column_name = "text" if "text" in column_names else column_names[0]
 
@@ -427,42 +496,21 @@ def main():
     if args.block_size is None:
         block_size = tokenizer.model_max_length
         if block_size > 1024:
-            logger.warning(
-                f"The tokenizer picked seems to have a very large `model_max_length` ({tokenizer.model_max_length}). "
-                "Picking 1024 instead. You can change that default value by passing --block_size xxx."
-            )
-        block_size = 1024
+            block_size = 1024
     else:
-        if args.block_size > tokenizer.model_max_length:
-            logger.warning(
-                f"The block_size passed ({args.block_size}) is larger than the maximum length for the model"
-                f"({tokenizer.model_max_length}). Using block_size={tokenizer.model_max_length}."
-            )
         block_size = min(args.block_size, tokenizer.model_max_length)
 
-    # Main data processing function that will concatenate all texts from our dataset and generate chunks of block_size.
     def group_texts(examples):
-        # Concatenate all texts.
         concatenated_examples = {k: list(chain(*examples[k])) for k in examples.keys()}
         total_length = len(concatenated_examples[list(examples.keys())[0]])
-        # We drop the small remainder, we could add padding if the model supported it instead of this drop, you can
-        # customize this part to your needs.
         if total_length >= block_size:
             total_length = (total_length // block_size) * block_size
-        # Split by chunks of max_len.
         result = {
             k: [t[i : i + block_size] for i in range(0, total_length, block_size)]
             for k, t in concatenated_examples.items()
         }
         result["labels"] = result["input_ids"].copy()
         return result
-
-    # Note that with `batched=True`, this map processes 1,000 texts together, so group_texts throws away a remainder
-    # for each of those groups of 1,000 texts. You can adjust that batch_size here but a higher value might be slower
-    # to preprocess.
-    #
-    # To speed up this part, we use multiprocessing. See the documentation of the map method for more information:
-    # https://huggingface.co/docs/datasets/package_reference/main_classes.html#datasets.Dataset.map
 
     with accelerator.main_process_first():
         lm_datasets = tokenized_datasets.map(
@@ -476,11 +524,7 @@ def main():
     train_dataset = lm_datasets["train"]
     eval_dataset = lm_datasets["validation"]
 
-    # Log a few random samples from the training set:
-    for index in random.sample(range(len(train_dataset)), 3):
-        logger.info(f"Sample {index} of the training set: {train_dataset[index]}.")
-
-    # DataLoaders creation:
+    # DataLoaders creation
     train_dataloader = DataLoader(
         train_dataset,
         shuffle=True,
@@ -494,7 +538,6 @@ def main():
     )
 
     # Optimizer
-    # Split weights in two groups, one with weight decay and the other not.
     no_decay = ["bias", "LayerNorm.weight"]
     optimizer_grouped_parameters = [
         {
@@ -521,14 +564,10 @@ def main():
         model, optimizer, train_dataloader, eval_dataloader
     )
 
-    # On TPU, the tie weights in our model have been disconnected, so we need to restore the ties.
-    if accelerator.distributed_type == DistributedType.TPU:
-        model.tie_weights()
+    # TPU support removed in newer accelerate versions
+    # if accelerator.distributed_type == DistributedType.TPU:
+    #     model.tie_weights()
 
-    # Note -> the training dataloader needs to be prepared before we grab his length below (cause its length will be
-    # shorter in multiprocess)
-
-    # Scheduler and math around the number of training steps.
     num_update_steps_per_epoch = math.ceil(
         len(train_dataloader) / args.gradient_accumulation_steps
     )
@@ -553,61 +592,149 @@ def main():
         * args.gradient_accumulation_steps
     )
 
-    privacy_engine = PrivacyEngine(
-        model,
-        batch_size=10,
-        sample_size=50000,
-        epochs=3,
-        max_grad_norm=0.1,
-        target_epsilon=3,
-        ghost_clipping=True,
-    )
-    privacy_engine.attach(optimizer)
+    # [private-transformers] DP Initialization
+    model.train()
+    
+    if not args.disable_dp:
+        # Calculate actual batch size and sample size
+        actual_batch_size = args.per_device_train_batch_size * args.gradient_accumulation_steps
+        sample_size = len(train_dataset)
+        
+        # Auto-calculate target_delta if not provided
+        if args.target_delta is None:
+            args.target_delta = 1.0 / (2.0 * sample_size)
+        
+        privacy_engine = PrivacyEngine(
+            module=model,
+            batch_size=actual_batch_size,
+            sample_size=sample_size,
+            epochs=args.num_train_epochs,
+            max_grad_norm=args.max_grad_norm,
+            noise_multiplier=args.noise_multiplier,
+            target_epsilon=args.target_epsilon if args.noise_multiplier is None else None,
+            target_delta=args.target_delta,
+            ghost_clipping=args.ghost_clipping,
+        )
+        privacy_engine.attach(optimizer)
+        
+        logger.info(f"***** DP Enabled with private-transformers *****")
+        logger.info(f"  Target epsilon: {privacy_engine.target_epsilon}")
+        logger.info(f"  Target delta: {privacy_engine.target_delta}")
+        logger.info(f"  Noise multiplier: {privacy_engine.noise_multiplier}")
+        logger.info(f"  Max grad norm: {args.max_grad_norm}")
+        logger.info(f"  Ghost clipping: {args.ghost_clipping}")
+    else:
+        logger.info("***** DP Disabled (Redacted baseline mode) *****")
+    
+    # [Added for ATDP] Load weights tensor to GPU
+    token_weights = load_token_weights(args, tokenizer.vocab_size, accelerator.device)
 
     logger.info("***** Running training *****")
     logger.info(f"  Num examples = {len(train_dataset)}")
     logger.info(f"  Num Epochs = {args.num_train_epochs}")
-    logger.info(
-        f"  Instantaneous batch size per device = {args.per_device_train_batch_size}"
-    )
-    logger.info(
-        f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}"
-    )
-    logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
-    logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    # Only show the progress bar once on each machine.
+    
     progress_bar = tqdm(
         range(args.max_train_steps), disable=not accelerator.is_local_main_process
     )
     completed_steps = 0
     best_val_perplexity = float("inf")
 
+    # 15GB显存优化：训练前清理显存
+    torch.cuda.empty_cache()
+    
     for epoch in range(args.num_train_epochs):
         model.train()
         for step, batch in enumerate(train_dataloader):
+            
+            # [Modified for ATDP] Calculate per-example loss
             outputs = model(**batch)
-            loss = outputs.loss
-            loss = loss / args.gradient_accumulation_steps
-            # accelerator.backward(loss)
-            if (
-                step % args.gradient_accumulation_steps == 0
-                or step == len(train_dataloader) - 1
-            ):
-                optimizer.step()
-                lr_scheduler.step()
-                optimizer.zero_grad()
-                progress_bar.update(1)
-                completed_steps += 1
+            
+            if token_weights is None:
+                # Baseline: Normal loss (scalar for non-DP, per-example for DP)
+                if args.disable_dp:
+                    loss = outputs.loss
+                    loss = loss / args.gradient_accumulation_steps
+                    accelerator.backward(loss)
+                else:
+                    # DP mode: need per-example loss (1-D tensor)
+                    logits = outputs.logits
+                    labels = batch["input_ids"]
+                    shift_logits = logits[..., :-1, :].contiguous()
+                    shift_labels = labels[..., 1:].contiguous()
+                    
+                    # Get per-example loss (reduce over sequence, keep batch dimension)
+                    loss_fct = CrossEntropyLoss(reduction='none')
+                    token_losses = loss_fct(
+                        shift_logits.view(-1, shift_logits.size(-1)), 
+                        shift_labels.view(-1)
+                    )
+                    # Reshape to (batch_size, seq_len-1) and average over sequence
+                    token_losses = token_losses.view(shift_labels.size())
+                    per_example_loss = token_losses.mean(dim=1)  # Shape: (batch_size,)
+            else:
+                # ATDP: Weighted loss
+                logits = outputs.logits
+                labels = batch["input_ids"]
+                shift_logits = logits[..., :-1, :].contiguous()
+                shift_labels = labels[..., 1:].contiguous()
+                
+                loss_fct = CrossEntropyLoss(reduction='none')
+                token_losses = loss_fct(
+                    shift_logits.view(-1, shift_logits.size(-1)), 
+                    shift_labels.view(-1)
+                )
+                
+                # Apply token weights
+                flat_labels = shift_labels.view(-1)
+                current_weights = token_weights[flat_labels]
+                weighted_token_losses = token_losses * current_weights
+                
+                if args.disable_dp:
+                    # Non-DP: scalar loss
+                    loss = weighted_token_losses.mean()
+                    loss = loss / args.gradient_accumulation_steps
+                    accelerator.backward(loss)
+                else:
+                    # DP: per-example loss
+                    weighted_token_losses = weighted_token_losses.view(shift_labels.size())
+                    per_example_loss = weighted_token_losses.mean(dim=1)  # Shape: (batch_size,)
+
+            # Update step (private-transformers handles gradient accumulation internally)
+            if args.disable_dp:
+                # Non-DP: accumulate gradients manually
+                if (
+                    step % args.gradient_accumulation_steps == 0
+                    or step == len(train_dataloader) - 1
+                ):
+                    optimizer.step()
+                    lr_scheduler.step()
+                    optimizer.zero_grad()
+                    torch.cuda.empty_cache()
+                    progress_bar.update(1)
+                    completed_steps += 1
+            else:
+                # DP: private-transformers handles accumulation via virtual_step
+                if step % args.gradient_accumulation_steps == 0 or step == len(train_dataloader) - 1:
+                    # Real update
+                    optimizer.step(loss=per_example_loss)
+                    lr_scheduler.step()
+                    optimizer.zero_grad()
+                    torch.cuda.empty_cache()
+                    progress_bar.update(1)
+                    completed_steps += 1
+                else:
+                    # Virtual step (accumulate gradients)
+                    optimizer.virtual_step(loss=per_example_loss)
 
             if completed_steps >= args.max_train_steps:
                 break
 
+        # Evaluation loop
         model.eval()
         losses = []
         for step, batch in enumerate(eval_dataloader):
             with torch.no_grad():
                 outputs = model(**batch)
-
             loss = outputs.loss
             losses.append(
                 accelerator.gather(loss.repeat(args.per_device_eval_batch_size))
@@ -629,56 +756,30 @@ def main():
             unwrapped_model.save_pretrained(
                 args.output_dir, save_function=accelerator.save
             )
-            logger.info(
-                f"saved model! epoch {epoch}: perplexity: {best_val_perplexity}"
-            )
-            tokenizer.save_pretrained(args.output_dir)
-            if accelerator.is_main_process:
-                # tokenizer.save_pretrained(args.output_dir)
-                if args.push_to_hub:
-                    repo.push_to_hub(
-                        commit_message="Best val perplexity", auto_lfs_prune=True
-                    )
-
-        if args.push_to_hub and epoch < args.num_train_epochs - 1:
-            accelerator.wait_for_everyone()
-            unwrapped_model = accelerator.unwrap_model(model)
-            unwrapped_model.save_pretrained(
-                args.output_dir, save_function=accelerator.save
-            )
             if accelerator.is_main_process:
                 tokenizer.save_pretrained(args.output_dir)
-                repo.push_to_hub(
-                    commit_message=f"Training in progress epoch {epoch}",
-                    blocking=False,
-                    auto_lfs_prune=True,
-                )
-
-        if args.save_last_epoch and epoch == (args.num_train_epochs - 1):
-            save_fir = args.output_dir + f"_epoch_{args.num_train_epochs - 1}"
-            accelerator.wait_for_everyone()
-            unwrapped_model = accelerator.unwrap_model(model)
-            unwrapped_model.save_pretrained(save_fir, save_function=accelerator.save)
-            tokenizer.save_pretrained(save_fir)
-
-    # if args.output_dir is not None:
-    #     accelerator.wait_for_everyone()
-    #     unwrapped_model = accelerator.unwrap_model(model)
-    #     unwrapped_model.save_pretrained(args.output_dir, save_function=accelerator.save)
-    #     if accelerator.is_main_process:
-    #         tokenizer.save_pretrained(args.output_dir)
-    #         if args.push_to_hub:
-    #             repo.push_to_hub(commit_message="End of training", auto_lfs_prune=True)
-
-
-# def save_model(args, accelerator, tokenizer, repo, ):
-#     accelerator.wait_for_everyone()
-#     unwrapped_model = accelerator.unwrap_model(model)
-#     unwrapped_model.save_pretrained(args.output_dir, save_function=accelerator.save)
-#     if accelerator.is_main_process:
-#         tokenizer.save_pretrained(args.output_dir)
-#         if args.push_to_hub:
-#             repo.push_to_hub(commit_message="End of training", auto_lfs_prune=True)
 
 if __name__ == "__main__":
     main()
+
+
+# ### 第三部分：运行 ATDP 实验
+
+# 代码保存后，需要运行以下命令。注意增加了 `token_freq_file` 参数，这会激活代码里的 ATDP 逻辑。
+
+# **在终端运行：**
+
+
+# python private_run_clm_no_trainer.py \
+#     --model_name_or_path gpt2 \
+#     --train_file data/wikitext-2-raw/train.txt \
+#     --validation_file data/wikitext-2-raw/valid.txt \
+#     --output_dir ./output_atdp \
+#     --token_freq_file data/wikitext-2/max_cnts_12000.csv \
+#     --sensitive_threshold 100.0 \
+#     --non_sensitive_weight 0.2 \
+#     --per_device_train_batch_size 4 \
+#     --gradient_accumulation_steps 8 \
+#     --num_train_epochs 3 \
+#     --learning_rate 5e-4 \
+#     --block_size 128

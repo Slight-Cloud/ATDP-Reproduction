@@ -1,4 +1,4 @@
-Metadata-Version: 2.1
+Metadata-Version: 2.4
 Name: private_transformers
 Version: 0.1.0
 Summary: Train Hugging Face transformers with differential privacy.
@@ -14,6 +14,15 @@ Requires-Dist: prv-accountant
 Requires-Dist: transformers
 Requires-Dist: numpy
 Requires-Dist: scipy
+Dynamic: author
+Dynamic: author-email
+Dynamic: classifier
+Dynamic: description
+Dynamic: home-page
+Dynamic: license-file
+Dynamic: requires-dist
+Dynamic: requires-python
+Dynamic: summary
 
 # private-transformers
 

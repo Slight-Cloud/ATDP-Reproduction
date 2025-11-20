@@ -1,0 +1,6 @@
+Model: gpt2
+Test file: data/wikitext-2-raw/test.txt
+Test samples: 2234
+Block size: 128
+Average Loss: 4.0616
+Perplexity: 58.0679
