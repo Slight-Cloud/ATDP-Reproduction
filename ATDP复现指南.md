@@ -564,13 +564,4 @@ python private_run_clm_no_trainer.py \
 
 **论文核心结论**：ATDP 方法在保护隐私的同时，实现了更好的模型性能！
 
----
 
-## 📞 支持与反馈
-
-- **论文仓库**: https://github.com/1784035059/ATDP
-- **硬件验证**: NVIDIA GeForce RTX 4070 Laptop GPU (8GB)
-- **创建时间**: 2025-11-20
-- **Python**: 3.9.25 | PyTorch: 2.0.1+cu117 | CUDA: 11.7
-
-**祝实验顺利！🎉**
